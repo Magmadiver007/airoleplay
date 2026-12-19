@@ -12,6 +12,10 @@ class ProviderError(Exception):
 class TransientProviderError(ProviderError):
     """Network error, timeout, rate limit: worth retrying."""
 
+    def __init__(self, message: str = "", retry_after: float | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after  # seconds the provider asked us to wait
+
 
 class BudgetExceeded(Exception):
     """Campaign budget (cost or calls per round) is used up. Game should pause."""

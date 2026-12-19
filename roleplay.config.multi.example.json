@@ -1,0 +1,28 @@
+{
+  "providers": {
+    "gemini": {
+      "type": "gemini",
+      "api_key_env": "GEMINI_API_KEY",
+      "requests_per_minute": 8
+    },
+    "ollama": {
+      "type": "openai_compatible",
+      "base_url": "http://localhost:11434/v1"
+    },
+    "openrouter": {
+      "type": "openai_compatible",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key_env": "OPENROUTER_API_KEY"
+    }
+  },
+  "default": {"provider": "gemini", "model": "gemini-3.8-flash"},
+  "roles": {
+    "memory": {"provider": "ollama", "model": "qwen2.5:7b"}
+  },
+  "personal": {
+    "Рэн": {"provider": "openrouter", "model": "ИМЯ_МОДЕЛИ_С_OPENROUTER"}
+  },
+  "prices_per_1m": {
+    "gemini/gemini-3.8-flash": [0.0, 0.0]
+  }
+}

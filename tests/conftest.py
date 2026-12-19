@@ -33,3 +33,19 @@ def scripted(replies):
         return items.pop(0) if items else act("end_turn")
 
     return decider
+
+
+@pytest.fixture
+def stub():
+    from tests.stub_server import Stub
+    s = Stub()
+    s.start()
+    yield s
+    s.stop()
+
+
+def gemini_reply(text, prompt=10, out=5, thoughts=0, finish="STOP"):
+    return {
+        "candidates": [{"content": {"role": "model", "parts": [{"text": text}]}, "finishReason": finish}],
+        "usageMetadata": {"promptTokenCount": prompt, "candidatesTokenCount": out, "thoughtsTokenCount": thoughts},
+    }

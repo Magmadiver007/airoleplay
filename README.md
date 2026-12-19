@@ -1,4 +1,4 @@
-# AI Roleplay — MVP 0.1, шаги 1–3
+# AI Roleplay — MVP 0.1, шаги 1–3 + подключение моделей
 
 Консольный движок форумной ролевой игры с ИИ-агентами. Реализовано по `SPEC.md`:
 
@@ -16,7 +16,7 @@
 
 ```bash
 pip install -e .[dev]
-pytest                    # 41 тест, API-ключи не нужны
+pytest                    # все тесты, API-ключи и интернет не нужны
 python -m roleplay.demo   # демо: 3 персонажа, 2 «провайдера», 3 раунда
 ```
 
@@ -32,3 +32,28 @@ python -m roleplay.demo   # демо: 3 персонажа, 2 «провайде
 - Неверный ответ модели: один повтор с текстом ошибки, затем `wait`.
 - Раунд заканчивается, если у всех AP = 0 или все завершили ход, если все подряд пропускают
   ход (`stalled`) или достигнут лимит слотов.
+
+## Подключение Gemini и других моделей
+
+1. Ключ: Google AI Studio (aistudio.google.com) → Get API key.
+2. Скопируйте `roleplay.config.example.json` в `roleplay.config.json` и впишите актуальное имя модели
+   (имена у Google меняются, проверяйте список в AI Studio). **Ключ в файл не пишется**, только имя
+   переменной окружения (`api_key_env`).
+3. Задайте ключ на время сессии (PowerShell):
+   ```powershell
+   $env:GEMINI_API_KEY = "ваш_ключ"
+   ```
+4. Проверка и игра:
+   ```
+   python -m roleplay.smoke --config roleplay.config.json
+   python -m roleplay.live_demo --config roleplay.config.json --rounds 2
+   ```
+
+Провайдеры подключаются через конфиг (см. `roleplay.config.multi.example.json`): `gemini`,
+`openai_compatible` (OpenRouter, Ollama, LM Studio, OpenAI и т. д.), `fake`. Модель выбирается по цепочке
+«персонаж → роль (`gm`, `memory`, ...) → по умолчанию». Свой тип провайдера добавляется классом
+`LLMProvider` и вызовом `register_provider_type(...)`, движок при этом не меняется.
+
+Бесплатный тариф Gemini ограничен по запросам в минуту и в день, поэтому у провайдера есть
+`requests_per_minute`; на бесплатном тарифе Google может использовать запросы для улучшения своих
+продуктов (актуальные условия смотрите у провайдера).

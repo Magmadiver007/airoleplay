@@ -123,7 +123,8 @@ class ModelRouter:
                           latency_ms=int((time.perf_counter() - started) * 1000))
                 last_error = e
                 if attempt < self.max_retries:
-                    self._sleep(min(2 ** attempt, 8))
+                    wait = max(2 ** attempt, e.retry_after or 0)
+                    self._sleep(min(wait, 60))
                 continue
             except ProviderError as e:
                 self._log(**base, status="error", error=str(e),
