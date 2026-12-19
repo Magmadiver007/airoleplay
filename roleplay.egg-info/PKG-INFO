@@ -1,0 +1,8 @@
+Metadata-Version: 2.4
+Name: roleplay
+Version: 0.1.0
+Summary: Console engine for AI-driven forum roleplay (MVP 0.1)
+Requires-Python: >=3.11
+Requires-Dist: pydantic>=2.0
+Provides-Extra: dev
+Requires-Dist: pytest>=7; extra == "dev"
