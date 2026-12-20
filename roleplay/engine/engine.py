@@ -70,6 +70,10 @@ ModifierFn = Callable[[int, str, str], int]  # (character_id, kind, key) -> bonu
 
 _WAIT = AgentAction(action_type=ActionType.WAIT)
 REPEAT_MSG = "ты повторяешь свою прошлую реплику: придумай другое действие или выбери end_turn"
+REPEAT_ACTION_MSG = (
+    "ты уже делал это с этой целью в этом раунде: выбери другое действие или закончи ход (end_turn)"
+)
+_ONCE_PER_TARGET = {ActionType.EXAMINE, ActionType.EXPLORE, ActionType.MOVE, ActionType.USE, ActionType.COMPLEX}
 
 
 def _norm(text: str) -> str:
@@ -248,6 +252,7 @@ class RoundEngine:
     # ---- deciding -----------------------------------------------------
     def _decide(self, rnd: dict, char_id: int, slot: int, ap_left: int) -> tuple[AgentAction, str]:
         last_error: str | None = None
+        last_note = ""
         for attempt in (0, 1):
             req = DecisionRequest(
                 campaign_id=rnd["campaign_id"], round_id=rnd["id"], round_number=rnd["number"],
@@ -264,13 +269,29 @@ class RoundEngine:
             except ActionParseError as e:
                 last_error = str(e)
                 continue
-            if self._repeats_own_post(char_id, action):
-                last_error = REPEAT_MSG
+            reason = self._repeat_reason(rnd["id"], char_id, action)
+            if reason:
+                last_note, last_error = reason
                 continue
             return action, ""
-        if last_error == REPEAT_MSG:
-            return _WAIT, "duplicate_post"
+        if last_error in (REPEAT_MSG, REPEAT_ACTION_MSG):
+            return _WAIT, last_note
         return _WAIT, f"invalid_response: {last_error}"
+
+    def _repeat_reason(self, round_id: int, char_id: int, action: AgentAction) -> tuple[str, str] | None:
+        """(note, message for the model) if the action only repeats what the character already did."""
+        if self._repeats_own_post(char_id, action):
+            return "duplicate_post", REPEAT_MSG
+        target = action.target.strip().casefold()
+        if action.action_type in _ONCE_PER_TARGET and target:
+            rows = self.conn.execute(
+                "SELECT target FROM actions WHERE round_id = ? AND character_id = ? AND action_type = ?"
+                " AND status IN ('accepted','pending_gm')",
+                (round_id, char_id, action.action_type.value),
+            )
+            if any(r["target"].strip().casefold() == target for r in rows):
+                return "duplicate_action", REPEAT_ACTION_MSG
+        return None
 
     def _repeats_own_post(self, char_id: int, action: AgentAction) -> bool:
         new = _norm(action.post)
