@@ -32,6 +32,8 @@ class GeminiProvider(LLMProvider):
         temperature: float | None = None,
         max_output_tokens: int = 2048,   # thinking models spend part of this on thinking
         requests_per_minute: float | None = None,
+        proxy: str | None = None,
+        ipv4_only: bool = False,
         extra_generation_config: dict | None = None,
         limiter: RateLimiter | None = None,
     ):
@@ -42,6 +44,12 @@ class GeminiProvider(LLMProvider):
         self._max_tokens = max_output_tokens
         self._extra = extra_generation_config or {}
         self._limiter = limiter or RateLimiter(requests_per_minute)
+        self._proxy = proxy
+        self._ipv4_only = ipv4_only
+
+    @property
+    def base_url(self) -> str:
+        return self._base
 
     def complete(self, *, model, system, messages: list[Message], json_mode=False, timeout=60.0) -> Response:
         gen: dict = {"maxOutputTokens": self._max_tokens, **self._extra}
@@ -66,6 +74,8 @@ class GeminiProvider(LLMProvider):
             {"x-goog-api-key": self._key},
             body,
             timeout,
+            self._proxy,
+            self._ipv4_only,
         )
         if status != 200:
             err = data.get("error", {}) if isinstance(data.get("error"), dict) else {}

@@ -1,14 +1,20 @@
-"""Round engine: narrative phase, action phase with action points.
+"""Round engine: narrative phase, action phase with action points, dice conflicts.
 
 Design rules (see SPEC.md):
-- The engine owns AP and costs; models only propose actions.
+- The engine owns AP, costs and dice; models only propose actions.
 - Every slot is recorded in `actions` (including waits and rejections), so the
   whole round state lives in the database and survives a restart.
 - Turn order is derived, not stored: the character with the fewest actions
   this round goes next, ties broken by a seeded RNG.
+- Conflicts (several characters going for the same `use` target or paying to
+  start a conversation with the same target) are resolved at the end of the
+  round by a d20 roll, atomically with closing the round.
 """
 from __future__ import annotations
 
+import difflib
+import json
+import re
 import sqlite3
 from dataclasses import dataclass
 from random import Random
@@ -17,13 +23,17 @@ from typing import Callable
 from ..ai.base import BudgetExceeded, ProviderError
 from ..db import repo
 from .models import (
-    CONTESTED_TYPES,
     DEFAULT_COSTS,
+    HELD_TYPES,
     ActionParseError,
     ActionType,
     AgentAction,
     parse_action,
 )
+
+
+class EngineConfigError(RuntimeError):
+    """The game is set up wrongly (e.g. an AI character without a decider)."""
 
 
 @dataclass(frozen=True)
@@ -44,10 +54,26 @@ class StepResult:
     detail: str = ""
 
 
+class Dice:
+    """d20 by default. Reproducible: seeded by campaign seed, round, contest, character, attempt."""
+
+    def __init__(self, sides: int = 20):
+        self.sides = sides
+
+    def roll(self, *, seed, round_id, kind, key, character_id, attempt) -> int:
+        return Random(f"{seed}:{round_id}:{kind}:{key}:{character_id}:{attempt}").randint(1, self.sides)
+
+
 Decider = Callable[[DecisionRequest], str]
 Narrator = Callable[[dict], str]
+ModifierFn = Callable[[int, str, str], int]  # (character_id, kind, key) -> bonus to the roll
 
 _WAIT = AgentAction(action_type=ActionType.WAIT)
+REPEAT_MSG = "ты повторяешь свою прошлую реплику: придумай другое действие или выбери end_turn"
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", " ", text.casefold()).strip()
 
 
 class RoundEngine:
@@ -57,11 +83,16 @@ class RoundEngine:
         deciders: dict[int, Decider] | None = None,
         narrator: Narrator | None = None,
         costs: dict[ActionType, int] | None = None,
+        dice: Dice | None = None,
+        modifier_for: ModifierFn | None = None,
     ):
         self.conn = conn
         self.deciders = dict(deciders or {})  # character_id -> decider; humans have none
         self.narrator = narrator
         self.costs = {**DEFAULT_COSTS, **(costs or {})}
+        self.dice = dice or Dice()
+        self.modifier_for = modifier_for or (lambda character_id, kind, key: 0)  # hook for future modifiers
+        self.last_error = ""  # why the last play_round/step stopped (budget, provider failure)
 
     # ---- rounds -------------------------------------------------------
     def current_round(self, campaign_id: int) -> dict | None:
@@ -72,26 +103,42 @@ class RoundEngine:
         ).fetchone()
         return dict(row) if row else None
 
-    def start_round(self, campaign_id: int) -> int:
+    def _create_round(self, campaign_id: int) -> int:
         with self.conn:
+            if self.conn.execute(
+                "SELECT 1 FROM actions a JOIN rounds r ON r.id = a.round_id"
+                " WHERE r.campaign_id = ? AND r.status = 'done' AND a.status = 'pending_gm' LIMIT 1",
+                (campaign_id,),
+            ).fetchone():
+                raise RuntimeError("в завершённых раундах остались неразрешённые конфликты")
             last = self.conn.execute(
                 "SELECT MAX(number) FROM rounds WHERE campaign_id = ?", (campaign_id,)
             ).fetchone()[0]
             cur = self.conn.execute(
                 "INSERT INTO rounds(campaign_id, number) VALUES (?, ?)", (campaign_id, (last or 0) + 1)
             )
-        self._begin_action(cur.lastrowid)
         return cur.lastrowid
+
+    def start_round(self, campaign_id: int) -> int:
+        round_id = self._create_round(campaign_id)
+        self._begin_action(round_id)
+        return round_id
 
     def _begin_action(self, round_id: int) -> None:
         """Narrative phase: GM post, then grant AP to every active character."""
         rnd = self._round(round_id)
         cid = rnd["campaign_id"]
         ap = repo.get_campaign(self.conn, cid)["settings"]["ap_per_round"]
-        text = (
-            self.narrator({"campaign_id": cid, "round_id": round_id, "round_number": rnd["number"]})
-            if self.narrator else f"Раунд {rnd['number']}."
-        )
+        if self.narrator:
+            prev = self.conn.execute(
+                "SELECT id FROM rounds WHERE campaign_id = ? AND number = ?", (cid, rnd["number"] - 1)
+            ).fetchone()
+            text = self.narrator({
+                "campaign_id": cid, "round_id": round_id, "round_number": rnd["number"],
+                "previous_round_id": prev["id"] if prev else None,
+            })
+        else:
+            text = f"Раунд {rnd['number']}."
         with self.conn:
             post_id = repo.add_post(self.conn, cid, round_id, text, kind="gm")
             self.conn.execute(
@@ -105,17 +152,23 @@ class RoundEngine:
             )
             repo.add_event(self.conn, cid, round_id, "round_started", {"number": rnd["number"], "ap": ap})
 
-    def play_round(self, campaign_id: int) -> tuple[int, str]:
-        """Start a new round or resume the unfinished one, then run its action phase."""
+    def play_round(self, campaign_id: int) -> tuple[int | None, str]:
+        """Start a new round or resume the unfinished one, then run its action phase.
+        Status 'paused' means budget or provider trouble: see `last_error`, fix it and call again."""
+        self.last_error = ""
         rnd = self.current_round(campaign_id)
-        if rnd is None:
-            round_id = self.start_round(campaign_id)
-        else:
-            round_id = rnd["id"]
-            if rnd["status"] == "narrative":
+        round_id = rnd["id"] if rnd else None
+        try:
+            if rnd is None:
+                round_id = self._create_round(campaign_id)
+                self._begin_action(round_id)
+            elif rnd["status"] == "narrative":
                 self._begin_action(round_id)
             elif rnd["status"] == "paused":
                 self._set_status(round_id, "action")
+        except (BudgetExceeded, ProviderError) as e:   # the game master could not narrate
+            self.last_error = str(e)
+            return round_id, "paused"
         return round_id, self.run_action_phase(round_id)
 
     def run_action_phase(self, round_id: int) -> str:
@@ -134,12 +187,12 @@ class RoundEngine:
 
         slots = self._scalar("SELECT COUNT(*) FROM actions WHERE round_id = ?", round_id)
         if slots >= settings["max_slots_per_round"]:
-            self._finish(rnd, "slot_limit")
+            self._close_round(rnd, "slot_limit")
             return StepResult("done", "slot_limit")
 
-        eligible = self._eligible(cid)
+        eligible = self._eligible(cid, round_id, settings["max_actions_per_round"])
         if not eligible:
-            self._finish(rnd, "all_done")
+            self._close_round(rnd, "all_done")
             return StepResult("done", "all_done")
 
         n = len(eligible)
@@ -148,7 +201,7 @@ class RoundEngine:
             (round_id, n),
         ).fetchall()
         if len(recent) == n and all(r["action_type"] == "wait" or r["status"] == "rejected" for r in recent):
-            self._finish(rnd, "stalled")
+            self._close_round(rnd, "stalled")
             return StepResult("done", "stalled")
 
         counts = {
@@ -163,12 +216,18 @@ class RoundEngine:
         actor = Random(f"{settings['seed']}:{round_id}:{slots}").choice(pool)
 
         if actor not in self.deciders:
-            return StepResult("waiting_human", str(actor))
+            who = repo.get_character(self.conn, actor)
+            if who["is_human"]:
+                return StepResult("waiting_human", str(actor))
+            raise EngineConfigError(
+                f"персонаж «{who['name']}» не отмечен как человек, но для него не настроен decider"
+            )
 
         ap_left = next(c["ap"] for c in eligible if c["id"] == actor)
         try:
             action, note = self._decide(rnd, actor, slots, ap_left)
         except BudgetExceeded as e:
+            self.last_error = str(e)
             self._set_status(round_id, "paused")
             return StepResult("paused", str(e))
         status = self._apply(rnd, actor, action, slots, note)
@@ -179,8 +238,9 @@ class RoundEngine:
         rnd = self._round(round_id)
         if rnd["status"] != "action":
             raise ValueError("round is not in the action phase")
-        if character_id not in {c["id"] for c in self._eligible(rnd["campaign_id"])}:
-            raise ValueError("character cannot act now (no AP or turn ended)")
+        cap = repo.get_campaign(self.conn, rnd["campaign_id"])["settings"]["max_actions_per_round"]
+        if character_id not in {c["id"] for c in self._eligible(rnd["campaign_id"], round_id, cap)}:
+            raise ValueError("character cannot act now (no AP, turn ended or action limit reached)")
         action = parse_action(raw)
         slot = self._scalar("SELECT COUNT(*) FROM actions WHERE round_id = ?", round_id)
         return self._apply(rnd, character_id, action, slot)
@@ -200,10 +260,34 @@ class RoundEngine:
             except ProviderError as e:
                 return _WAIT, f"provider_error: {e}"   # one failing provider must not stop the others
             try:
-                return parse_action(raw), ""
+                action = parse_action(raw)
             except ActionParseError as e:
                 last_error = str(e)
+                continue
+            if self._repeats_own_post(char_id, action):
+                last_error = REPEAT_MSG
+                continue
+            return action, ""
+        if last_error == REPEAT_MSG:
+            return _WAIT, "duplicate_post"
         return _WAIT, f"invalid_response: {last_error}"
+
+    def _repeats_own_post(self, char_id: int, action: AgentAction) -> bool:
+        new = _norm(action.post)
+        if not new:
+            return False
+        rows = self.conn.execute(
+            "SELECT post FROM actions WHERE character_id = ? AND post != ''"
+            " AND status IN ('accepted','pending_gm') ORDER BY id DESC LIMIT 3",
+            (char_id,),
+        )
+        for r in rows:
+            old = _norm(r["post"])
+            if new == old:
+                return True
+            if min(len(new), len(old)) >= 25 and difflib.SequenceMatcher(None, new, old).ratio() >= 0.9:
+                return True
+        return False
 
     # ---- applying -----------------------------------------------------
     def _apply(self, rnd: dict, char_id: int, action: AgentAction, slot: int, note: str = "") -> str:
@@ -228,28 +312,40 @@ class RoundEngine:
                     self.conn.execute(
                         "UPDATE character_state SET ap = ap - ? WHERE character_id = ?", (cost, char_id)
                     )
-                    if self._conflicts(rid, char_id, action):
-                        status = "pending_gm"
+                    if t in HELD_TYPES:
+                        status = "pending_gm"   # published and applied when the round is closed
             cur = self.conn.execute(
                 "INSERT INTO actions(round_id, character_id, operation_id, action_type, target,"
                 " intent, post, ap_cost, status, note) VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (rid, char_id, op_id, t.value, action.target, action.intent, action.post, cost, status, note),
             )
             action_id = cur.lastrowid
-            if status != "rejected" and action.post.strip():
-                repo.add_post(self.conn, cid, rid, action.post, author_id=char_id,
-                              kind="character", action_id=action_id)
-            event = {
-                "accepted": "action_accepted", "pending_gm": "action_conflict",
-            }.get(status)
-            if t == ActionType.END_TURN:
-                event = "turn_ended"
-            if t != ActionType.WAIT and event:
-                repo.add_event(self.conn, cid, rid, event, {
-                    "action_id": action_id, "character_id": char_id, "action_type": t.value,
-                    "target": action.target, "cost": cost, "intent": action.intent,
-                })
+            if status == "accepted":
+                if action.post.strip():
+                    self._publish(cid, rid, char_id, action, action_id)
+                if t == ActionType.END_TURN:
+                    self._event(cid, rid, "turn_ended", action_id, char_id, action, cost)
+                elif t != ActionType.WAIT:
+                    self._event(cid, rid, "action_accepted", action_id, char_id, action, cost)
         return status
+
+    def _event(self, cid, rid, type_, action_id, char_id, action: AgentAction, cost) -> None:
+        repo.add_event(self.conn, cid, rid, type_, {
+            "action_id": action_id, "character_id": char_id, "action_type": action.action_type.value,
+            "target": action.target, "cost": cost, "intent": action.intent,
+        })
+
+    def _publish(self, cid: int, rid: int, char_id: int, action: AgentAction, action_id: int) -> None:
+        viewers: set[int] = set()
+        visibility = "public"
+        if action.private and action.action_type == ActionType.TALK:
+            visibility = "restricted"
+            viewers = {char_id}
+            target = self._party_key(cid, action.target)
+            if target.isdigit():
+                viewers.add(int(target))
+        repo.add_post(self.conn, cid, rid, action.post, author_id=char_id, kind="character",
+                      action_id=action_id, visibility=visibility, viewers=viewers)
 
     def _cost(self, rnd: dict, char_id: int, action: AgentAction, settings: dict) -> int:
         if action.action_type != ActionType.TALK:
@@ -277,35 +373,105 @@ class RoundEngine:
                 return str(c["id"])
         return f"npc:{t}"
 
-    def _conflicts(self, round_id: int, char_id: int, action: AgentAction) -> bool:
-        if action.action_type not in CONTESTED_TYPES or not action.target.strip():
-            return False
-        wanted = action.target.strip().casefold()
-        # casefold in Python: SQLite lower() does not handle Cyrillic
-        rows = self.conn.execute(
-            "SELECT target FROM actions WHERE round_id = ? AND character_id != ? AND action_type = ?"
-            " AND status IN ('accepted','pending_gm')",
-            (round_id, char_id, action.action_type.value),
-        )
-        return any(r["target"].strip().casefold() == wanted for r in rows)
+    # ---- conflicts: dice at the end of the round ---------------------------
+    def conflicts(self, round_id: int) -> list[dict]:
+        return repo.conflicts_for_round(self.conn, round_id)
 
-    # ---- GM hooks (used by the game master agent in step 4) ----------
-    def pending_conflicts(self, round_id: int) -> list[dict]:
-        rows = self.conn.execute(
-            "SELECT * FROM actions WHERE round_id = ? AND status = 'pending_gm' ORDER BY id", (round_id,)
-        )
-        return [dict(r) for r in rows]
+    def _contest_key(self, cid: int, action: dict) -> str:
+        if action["action_type"] == "talk":
+            return self._party_key(cid, action["target"])
+        return action["target"].strip().casefold()
 
-    def resolve_conflict(self, action_id: int, outcome: str) -> None:
-        act = self.conn.execute("SELECT * FROM actions WHERE id = ?", (action_id,)).fetchone()
-        if act is None or act["status"] != "pending_gm":
-            raise ValueError("action is not waiting for the game master")
-        rnd = self._round(act["round_id"])
-        with self.conn:
-            self.conn.execute("UPDATE actions SET status = 'resolved' WHERE id = ?", (action_id,))
-            repo.add_post(self.conn, rnd["campaign_id"], rnd["id"], outcome, kind="gm")
-            repo.add_event(self.conn, rnd["campaign_id"], rnd["id"], "conflict_resolved",
-                           {"action_id": action_id, "outcome": outcome})
+    def _resolve_conflicts(self, rnd: dict) -> None:
+        """Runs inside the transaction that closes the round."""
+        cid, rid = rnd["campaign_id"], rnd["id"]
+        settings = repo.get_campaign(self.conn, cid)["settings"]
+        rows = self.conn.execute(
+            "SELECT * FROM actions WHERE round_id = ? AND ((action_type = 'use' AND status = 'pending_gm')"
+            " OR (action_type = 'talk' AND ap_cost > 0 AND status = 'accepted')) ORDER BY id",
+            (rid,),
+        ).fetchall()
+        groups: dict[tuple[str, str], list[dict]] = {}
+        for r in rows:
+            a = dict(r)
+            groups.setdefault((a["action_type"], self._contest_key(cid, a)), []).append(a)
+        names = {c["id"]: c["name"] for c in repo.list_characters(self.conn, cid, active_only=False)}
+
+        for (kind, key), acts in groups.items():
+            by_char: dict[int, list[dict]] = {}
+            for a in acts:
+                by_char.setdefault(a["character_id"], []).append(a)
+            if len(by_char) < 2:          # nobody competes
+                if kind == "use":
+                    for a in acts:
+                        self._publish_held(cid, rid, a)
+                continue
+
+            winner, last_roll, mods, history = self._roll_off(rid, settings, kind, key, by_char)
+            conflict_id = self.conn.execute(
+                "INSERT INTO conflicts(round_id, kind, target, winner_character_id) VALUES (?,?,?,?)",
+                (rid, kind, acts[0]["target"], winner),
+            ).lastrowid
+            for ch, ch_acts in by_char.items():
+                self.conn.execute(
+                    "INSERT INTO conflict_entries(conflict_id, character_id, action_id, roll, modifier, rolls)"
+                    " VALUES (?,?,?,?,?,?)",
+                    (conflict_id, ch, ch_acts[0]["id"], last_roll[ch], mods[ch], json.dumps(history[ch])),
+                )
+                for a in ch_acts:
+                    if ch == winner:
+                        if kind == "use":
+                            self._publish_held(cid, rid, a)
+                    else:
+                        self.conn.execute(
+                            "UPDATE actions SET status = 'rejected', note = 'lost_conflict' WHERE id = ?",
+                            (a["id"],),
+                        )
+            label = "Спор за" if kind == "use" else "Спор за внимание"
+            shown = ", ".join(
+                f"{names[ch]} {last_roll[ch]}" + (f"{mods[ch]:+d}={last_roll[ch] + mods[ch]}" if mods[ch] else "")
+                for ch in by_char
+            )
+            repo.add_post(self.conn, cid, rid,
+                          f"🎲 {label} «{acts[0]['target']}»: {shown}. Побеждает {names[winner]}.", kind="gm")
+            repo.add_event(self.conn, cid, rid, "conflict_resolved", {
+                "conflict_id": conflict_id, "kind": kind, "target": acts[0]["target"],
+                "winner_character_id": winner, "rolls": {str(ch): history[ch] for ch in by_char},
+                "modifiers": {str(ch): mods[ch] for ch in by_char},
+            })
+
+    def _roll_off(self, rid, settings, kind, key, by_char):
+        chars = sorted(by_char)
+        mods = {c: int(self.modifier_for(c, kind, key)) for c in chars}
+        history: dict[int, list[int]] = {c: [] for c in chars}
+        contenders, attempt = chars, 0
+        while True:
+            totals = {}
+            for c in contenders:
+                roll = self.dice.roll(seed=settings["seed"], round_id=rid, kind=kind, key=key,
+                                      character_id=c, attempt=attempt)
+                history[c].append(roll)
+                totals[c] = roll + mods[c]
+            top = max(totals.values())
+            leaders = [c for c in contenders if totals[c] == top]
+            if len(leaders) == 1:
+                winner = leaders[0]
+                break
+            contenders, attempt = leaders, attempt + 1   # tie: only the tied characters roll again
+            if attempt >= 20:
+                winner = min(leaders)
+                break
+        return winner, {c: history[c][-1] for c in chars}, mods, history
+
+    def _publish_held(self, cid: int, rid: int, a: dict) -> None:
+        self.conn.execute("UPDATE actions SET status = 'accepted' WHERE id = ?", (a["id"],))
+        if a["post"].strip():
+            repo.add_post(self.conn, cid, rid, a["post"], author_id=a["character_id"],
+                          kind="character", action_id=a["id"])
+        repo.add_event(self.conn, cid, rid, "action_accepted", {
+            "action_id": a["id"], "character_id": a["character_id"], "action_type": a["action_type"],
+            "target": a["target"], "cost": a["ap_cost"], "intent": a["intent"],
+        })
 
     # ---- helpers ------------------------------------------------------
     def _round(self, round_id: int) -> dict:
@@ -317,21 +483,26 @@ class RoundEngine:
     def _scalar(self, sql: str, *args):
         return self.conn.execute(sql, args).fetchone()[0]
 
-    def _eligible(self, campaign_id: int) -> list[dict]:
-        rows = self.conn.execute(
+    def _eligible(self, campaign_id: int, round_id: int, cap: int | None = None) -> list[dict]:
+        sql = (
             "SELECT c.id AS id, s.ap AS ap FROM characters c JOIN character_state s"
             " ON s.character_id = c.id WHERE c.campaign_id = ? AND c.active = 1"
-            " AND s.ap > 0 AND s.ended = 0 ORDER BY c.id",
-            (campaign_id,),
+            " AND s.ap > 0 AND s.ended = 0"
         )
-        return [dict(r) for r in rows]
+        args: list = [campaign_id]
+        if cap is not None:
+            sql += " AND (SELECT COUNT(*) FROM actions a WHERE a.round_id = ? AND a.character_id = c.id) < ?"
+            args += [round_id, cap]
+        return [dict(r) for r in self.conn.execute(sql + " ORDER BY c.id", args)]
 
     def _set_status(self, round_id: int, status: str) -> None:
         with self.conn:
             self.conn.execute("UPDATE rounds SET status = ? WHERE id = ?", (status, round_id))
 
-    def _finish(self, rnd: dict, reason: str) -> None:
+    def _close_round(self, rnd: dict, reason: str) -> None:
+        """Resolve conflicts and finish the round in one transaction."""
         with self.conn:
+            self._resolve_conflicts(rnd)
             self.conn.execute(
                 "UPDATE rounds SET status = 'done', finished_at = CURRENT_TIMESTAMP WHERE id = ?", (rnd["id"],)
             )

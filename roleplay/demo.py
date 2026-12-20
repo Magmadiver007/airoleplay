@@ -45,9 +45,7 @@ def main() -> None:
         narrator=lambda ctx: f"Раунд {ctx['round_number']}. Дождь стих, на мостовой лежит посыльный.",
     )
     for _ in range(3):
-        round_id, status = engine.play_round(cid)
-        for c in engine.pending_conflicts(round_id):
-            engine.resolve_conflict(c["id"], "Письмо достаётся тому, кто схватил его первым.")
+        engine.play_round(cid)
 
     for p in repo.feed(conn, cid):
         print(f"[R{p['round_number']}] {p['author']}: {p['body']}")

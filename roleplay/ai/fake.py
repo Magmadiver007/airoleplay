@@ -25,7 +25,7 @@ class FakeProvider(LLMProvider):
         return cls(lambda **_: next(it), name=name)
 
     def complete(self, *, model, system, messages: list[Message], json_mode=False, timeout=60.0) -> Response:
-        self.calls.append({"model": model, "system": system, "messages": messages})
+        self.calls.append({"model": model, "system": system, "messages": messages, "timeout": timeout})
         if self._queue is not None:
             if not self._queue:
                 raise ProviderError("FakeProvider script exhausted")

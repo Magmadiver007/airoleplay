@@ -6,13 +6,19 @@ from __future__ import annotations
 
 import argparse
 
+from .agents import GameMaster
 from .ai import ConfigError, build_router, load_config
+from .ai.diagnostics import check_ref, hint_for
 from .db import connect, repo
 from .engine import ModelDecider, RoundEngine
 
-SCENE = (
-    "Дождь стих. На мостовой у таверны лежит мёртвый посыльный, на его руке странная татуировка. "
-    "Стража оцепила улицу, но не пускает любопытных."
+PREMISE = (
+    "Портовый город Вельмор, ночь после дождя. У таверны «Ржавый якорь» нашли мёртвого посыльного "
+    "с необычной татуировкой на руке. Стража оцепила улицу."
+)
+STYLE = (
+    "Приключенческая детективная драма в тоне фэнтези. Конфликты персонажей острые, но без грубой "
+    "брани, оскорблений по полу и открытых угроз расправой."
 )
 
 CAST = [
@@ -31,13 +37,14 @@ CAST = [
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="roleplay.config.json")
-    ap.add_argument("--rounds", type=int, default=2)
+    ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--db", default="live_demo.db")
     args = ap.parse_args()
 
     conn = connect(args.db)
     cid = repo.create_campaign(conn, "Live demo", {
-        "ap_per_round": 3, "max_calls_per_round": 30, "max_slots_per_round": 20,
+        "ap_per_round": 3, "max_calls_per_round": 40, "max_slots_per_round": 24,
+        "max_actions_per_round": 5, "premise": PREMISE, "style": STYLE,
     })
     ids = [repo.add_character(conn, cid, **c) for c in CAST]
     try:
@@ -46,17 +53,28 @@ def main() -> int:
         print(f"Ошибка конфигурации: {e}")
         return 2
 
+    ok, text, secs = check_ref(router, router.default, timeout=20)
+    if not ok:
+        print(f"Модель по умолчанию не отвечает ({secs:.0f} с): {text}")
+        hint = hint_for(text)
+        if hint:
+            print(f"Подсказка: {hint}")
+        return 3
+
     decider = ModelDecider(router)
-    engine = RoundEngine(conn, {i: decider for i in ids}, narrator=lambda ctx: SCENE)
+    engine = RoundEngine(conn, {i: decider for i in ids}, narrator=GameMaster(router))
     shown = 0
-    for _ in range(args.rounds):
-        _, status = engine.play_round(cid)
-        for p in repo.feed(conn, cid)[shown:]:
-            print(f"[R{p['round_number']}] {p['author']}: {p['body']}\n")
-        shown = len(repo.feed(conn, cid))
-        if status != "done":
-            print(f"Игра остановилась: {status}")
-            break
+    try:
+        for _ in range(args.rounds):
+            _, status = engine.play_round(cid)
+            for p in repo.feed(conn, cid)[shown:]:
+                print(f"[R{p['round_number']}] {p['author']}: {p['body']}\n")
+            shown = len(repo.feed(conn, cid))
+            if status != "done":
+                print(f"Игра остановилась: {status}. {engine.last_error}")
+                break
+    except KeyboardInterrupt:
+        print("\nПрервано пользователем.")
 
     notes = conn.execute(
         "SELECT note, COUNT(*) n FROM actions WHERE note != '' GROUP BY note ORDER BY n DESC LIMIT 5"
@@ -66,10 +84,15 @@ def main() -> int:
         for r in notes:
             print(f"  {r['n']}x {r['note'][:200]}")
     total = conn.execute(
-        "SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cost),0)"
-        " FROM llm_requests WHERE status = 'ok'"
+        "SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cost),0),"
+        " COALESCE(SUM(1 - cost_known), 0) FROM llm_requests WHERE status = 'ok'"
     ).fetchone()
-    print(f"Вызовов: {total[0]}, токенов: {total[1]} вх. / {total[2]} исх., стоимость: {total[3]:.4f} USD")
+    cost = f"{total[3]:.4f} USD" if not total[4] else (
+        f"неизвестна: для {total[4]} вызовов не заданы цены (prices_per_1m); известная часть {total[3]:.4f} USD")
+    print(f"Вызовов: {total[0]}, токенов: {total[1]} вх. / {total[2]} исх., стоимость: {cost}")
+    failed = conn.execute("SELECT COUNT(*) FROM llm_requests WHERE status = 'error'").fetchone()[0]
+    if failed:
+        print(f"Неудачных обращений к моделям: {failed} (повторы учтены в бюджете)")
     return 0
 
 

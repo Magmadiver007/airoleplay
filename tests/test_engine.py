@@ -2,8 +2,8 @@ import pytest
 
 from roleplay.ai import FakeProvider, ModelRef, ModelRouter, ProviderError
 from roleplay.db import connect, repo
-from roleplay.engine import ActionParseError, ModelDecider, RoundEngine, parse_action
-from tests.conftest import act, make_campaign, scripted
+from roleplay.engine import ActionParseError, EngineConfigError, ModelDecider, RoundEngine, parse_action
+from tests.conftest import ScriptedDice, act, make_campaign, scripted
 
 
 def ap(conn, char_id):
@@ -97,20 +97,6 @@ def test_talk_to_unknown_npc_works(conn):
     eng = RoundEngine(conn, {a: scripted([act("talk", "стражник"), act("talk", "Стражник")]), b: scripted([])})
     eng.play_round(cid)
     assert [x["ap_cost"] for x in actions(conn, a) if x["action_type"] == "talk"] == [1, 0]
-
-
-def test_same_target_use_goes_to_game_master(conn):
-    cid, (a, b) = make_campaign(conn)
-    eng = RoundEngine(conn, {a: scripted([act("use", "ключ", "беру")]),
-                             b: scripted([act("use", "Ключ", "хватаю")])})
-    round_id, _ = eng.play_round(cid)
-    statuses = sorted(x["status"] for x in actions(conn) if x["action_type"] == "use")
-    assert statuses == ["accepted", "pending_gm"]
-    pending = eng.pending_conflicts(round_id)
-    assert len(pending) == 1
-    eng.resolve_conflict(pending[0]["id"], "Ключ достаётся тому, кто быстрее.")
-    assert eng.pending_conflicts(round_id) == []
-    assert any(r["body"].startswith("Ключ достаётся") for r in repo.feed(conn, cid))
 
 
 def test_examining_same_target_is_not_a_conflict(conn):

@@ -166,3 +166,92 @@ def test_rate_limiter_disabled_by_default():
     for _ in range(5):
         rl.wait()
     assert slept == []
+
+
+# ---- timeouts, proxy, diagnostics ------------------------------------------------
+def test_read_timeout_gives_clear_transient_error(stub):
+    stub.delay = 0.6
+    stub.reply(200, gemini_reply("late"))
+    with pytest.raises(TransientProviderError, match="нет ответа от 127.0.0.1"):
+        gemini(stub).complete(model="m", system="", messages=MSGS, timeout=0.2)
+
+
+def test_proxy_option_routes_request_through_proxy(stub):
+    stub.reply(200, {"choices": [{"message": {"content": "ok"}}]})
+    prov = OpenAICompatibleProvider("http://example.invalid/v1", proxy=stub.url)
+    assert prov.complete(model="m", system="", messages=MSGS).text == "ok"
+    assert stub.requests[0]["path"] == "http://example.invalid/v1/chat/completions"
+
+
+def test_router_passes_timeout_to_provider(conn):
+    from roleplay.ai import FakeProvider, ModelRef, ModelRouter
+    prov = FakeProvider(["x"])
+    ModelRouter(conn, {"a": prov}, ModelRef("a", "m"), timeout=7).complete(
+        role="r", system="s", messages=MSGS, operation_id="o")
+    assert prov.calls[0]["timeout"] == 7
+
+
+def test_hints_for_common_failures():
+    from roleplay.ai.diagnostics import hint_for, proxy_summary
+    assert "регион" in hint_for("HTTP 400: User location is not supported for the API use.")
+    assert "не ответил" in hint_for("нет ответа от x за 20 с (соединение блокируется?)")
+    assert "имя модели" in hint_for("HTTP 404: model not found")
+    assert hint_for("что-то другое") is None
+    assert isinstance(proxy_summary(), str)
+
+
+def test_check_ref_reports_failure_fast(conn, stub):
+    from roleplay.ai import ModelRef, build_router
+    stub.reply(400, {"error": {"message": "User location is not supported for the API use."}})
+    cfg = {"providers": {"g": {"type": "gemini", "api_key_env": "K", "base_url": stub.url + "/v1beta"}},
+           "default": {"provider": "g", "model": "m"}}
+    from roleplay.ai.diagnostics import check_ref
+    router = build_router(conn, cfg, env={"K": "x"}, max_retries=0)
+    ok, text, _ = check_ref(router, ModelRef("g", "m"), timeout=5)
+    assert not ok and "location is not supported" in text
+
+
+def test_proxy_direct_ignores_environment_proxy(stub, monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")  # dead proxy
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    stub.reply(200, {"choices": [{"message": {"content": "ok"}}]})
+    direct = OpenAICompatibleProvider(stub.url, proxy="direct")
+    assert direct.complete(model="m", system="", messages=MSGS, timeout=5).text == "ok"
+    assert stub.requests[0]["path"] == "/chat/completions"  # reached the server itself, not the proxy
+
+
+def test_connect_timeout_message_differs_from_read_timeout(monkeypatch):
+    import urllib.error
+    import urllib.request
+
+    def fake_open(self, *a, **kw):  # what urllib raises when the TCP connect itself times out
+        raise urllib.error.URLError(TimeoutError("timed out"))
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fake_open)
+    prov = GeminiProvider("k", base_url="https://example.invalid/v1beta")
+    with pytest.raises(TransientProviderError) as e:
+        prov.complete(model="m", system="", messages=MSGS, timeout=5)
+    assert "не удалось подключиться к example.invalid" in str(e.value)
+
+
+def test_ipv4_only_flag_works_against_local_server(stub):
+    stub.reply(200, gemini_reply("ok"))
+    prov = GeminiProvider("k", base_url=stub.url + "/v1beta", ipv4_only=True)
+    assert prov.complete(model="m", system="", messages=MSGS).text == "ok"
+
+
+def test_retry_after_accepts_http_date(stub):
+    import email.utils
+    import time
+    stub.reply(429, {"error": {"message": "slow"}}, {"Retry-After": email.utils.formatdate(time.time() + 30, usegmt=True)})
+    with pytest.raises(TransientProviderError) as e:
+        OpenAICompatibleProvider(stub.url).complete(model="m", system="", messages=MSGS)
+    assert 20 < e.value.retry_after <= 31
+
+
+def test_openai_compat_max_tokens_parameter_name_is_configurable(stub):
+    stub.reply(200, {"choices": [{"message": {"content": "ok"}}]})
+    prov = OpenAICompatibleProvider(stub.url, max_tokens=50, max_tokens_param="max_completion_tokens")
+    prov.complete(model="m", system="", messages=MSGS)
+    body = stub.requests[0]["body"]
+    assert body["max_completion_tokens"] == 50 and "max_tokens" not in body

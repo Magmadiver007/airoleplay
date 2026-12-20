@@ -1,0 +1,11 @@
+{
+  "providers": {
+    "gemini": {
+      "type": "gemini",
+      "api_key_env": "GEMINI_API_KEY",
+      "requests_per_minute": 8,
+      "max_output_tokens": 2048
+    }
+  },
+  "default": {"provider": "gemini", "model": "gemini-3.5-flash-lite"}
+}

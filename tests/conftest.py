@@ -49,3 +49,17 @@ def gemini_reply(text, prompt=10, out=5, thoughts=0, finish="STOP"):
         "candidates": [{"content": {"role": "model", "parts": [{"text": text}]}, "finishReason": finish}],
         "usageMetadata": {"promptTokenCount": prompt, "candidatesTokenCount": out, "thoughtsTokenCount": thoughts},
     }
+
+
+class ScriptedDice:
+    """Dice with predefined rolls per character id. A list is consumed in order,
+    the last value repeats; a plain number is always rolled."""
+
+    def __init__(self, rolls):
+        self.rolls = {k: list(v) if isinstance(v, (list, tuple)) else [v] for k, v in rolls.items()}
+        self.calls = []
+
+    def roll(self, *, character_id, **ctx):
+        self.calls.append((character_id, ctx))
+        queue = self.rolls[character_id]
+        return queue.pop(0) if len(queue) > 1 else queue[0]

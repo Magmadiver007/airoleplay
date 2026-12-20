@@ -14,6 +14,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "ap_per_round": 4,
     "free_talk_limit": 3,        # free lines in an already started conversation
     "max_slots_per_round": 50,   # safety limit against endless rounds
+    "max_actions_per_round": 8,  # per character, free talk lines included
+    "premise": "",               # setting of the campaign, known to everybody
+    "style": "",                 # tone and content rules for the game master and characters
     "max_calls_per_round": None, # LLM call budget per round
     "max_cost": None,            # total LLM cost budget for the campaign
     "seed": 0,                   # makes turn order reproducible
@@ -115,23 +118,66 @@ def add_post(
     author_id: int | None = None,
     kind: str = "character",
     action_id: int | None = None,
+    visibility: str = "public",
+    viewers: tuple[int, ...] | set[int] = (),
 ) -> int:
+    """visibility 'public' is seen by everybody; 'restricted' only by the author and `viewers`
+    (the game master sees everything)."""
     cur = conn.execute(
-        "INSERT INTO posts(campaign_id, round_id, author_id, kind, body, action_id)"
-        " VALUES (?,?,?,?,?,?)",
-        (campaign_id, round_id, author_id, kind, body, action_id),
+        "INSERT INTO posts(campaign_id, round_id, author_id, kind, body, action_id, visibility)"
+        " VALUES (?,?,?,?,?,?,?)",
+        (campaign_id, round_id, author_id, kind, body, action_id, visibility),
     )
+    for viewer in viewers:
+        conn.execute("INSERT OR IGNORE INTO post_viewers(post_id, character_id) VALUES (?, ?)",
+                     (cur.lastrowid, viewer))
     return cur.lastrowid
 
 
-def feed(conn: sqlite3.Connection, campaign_id: int, limit: int | None = None) -> list[dict]:
-    """Posts in order, with author names (NULL author = game master)."""
+def feed(conn: sqlite3.Connection, campaign_id: int, limit: int | None = None,
+         viewer_id: int | None = None) -> list[dict]:
+    """Posts in order. viewer_id=None is the game master's view (everything);
+    otherwise only what that character may see."""
     sql = (
-        "SELECT p.id, p.round_id, p.kind, p.body, COALESCE(c.name, 'Мастер') AS author,"
+        "SELECT p.id, p.round_id, p.kind, p.body, p.visibility, COALESCE(c.name, 'Мастер') AS author,"
         " r.number AS round_number FROM posts p"
         " LEFT JOIN characters c ON c.id = p.author_id"
         " LEFT JOIN rounds r ON r.id = p.round_id"
-        " WHERE p.campaign_id = ? ORDER BY p.id"
+        " WHERE p.campaign_id = ? AND (? IS NULL OR p.visibility = 'public' OR p.author_id = ?"
+        " OR EXISTS (SELECT 1 FROM post_viewers v WHERE v.post_id = p.id AND v.character_id = ?))"
+        " ORDER BY p.id"
     )
-    rows = [dict(r) for r in conn.execute(sql, (campaign_id,))]
+    rows = [dict(r) for r in conn.execute(sql, (campaign_id, viewer_id, viewer_id, viewer_id))]
     return rows[-limit:] if limit else rows
+
+
+def get_world(conn: sqlite3.Connection, campaign_id: int, key: str, default: str = "") -> str:
+    row = conn.execute(
+        "SELECT value FROM world_state WHERE campaign_id = ? AND key = ?", (campaign_id, key)
+    ).fetchone()
+    return row["value"] if row else default
+
+
+def set_world(conn: sqlite3.Connection, campaign_id: int, key: str, value: str) -> None:
+    with conn:
+        conn.execute(
+            "INSERT INTO world_state(campaign_id, key, value) VALUES (?,?,?)"
+            " ON CONFLICT(campaign_id, key) DO UPDATE SET value = excluded.value",
+            (campaign_id, key, value),
+        )
+
+
+def conflicts_for_round(conn: sqlite3.Connection, round_id: int) -> list[dict]:
+    """Resolved dice conflicts of a round, with names and rolls (for the game master)."""
+    out = []
+    for c in conn.execute("SELECT * FROM conflicts WHERE round_id = ? ORDER BY id", (round_id,)):
+        entries = [
+            dict(e) for e in conn.execute(
+                "SELECT ch.name AS name, e.character_id, e.roll, e.modifier, e.rolls"
+                " FROM conflict_entries e JOIN characters ch ON ch.id = e.character_id"
+                " WHERE e.conflict_id = ? ORDER BY e.character_id", (c["id"],))
+        ]
+        winner = next((e["name"] for e in entries if e["character_id"] == c["winner_character_id"]), "")
+        out.append({"id": c["id"], "kind": c["kind"], "target": c["target"], "winner": winner,
+                    "entries": [{**e, "total": e["roll"] + e["modifier"]} for e in entries]})
+    return out

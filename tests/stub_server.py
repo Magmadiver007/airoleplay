@@ -1,6 +1,7 @@
 """Local HTTP stub to test real HTTP providers without the network."""
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -8,6 +9,7 @@ class Stub:
     def __init__(self):
         self.requests: list[dict] = []
         self.responses: list[tuple[int, dict, dict]] = []  # (status, body, headers)
+        self.delay = 0.0
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -18,6 +20,7 @@ class Stub:
                     "path": self.path, "body": body,
                     "headers": {k.lower(): v for k, v in self.headers.items()},
                 })
+                time.sleep(stub.delay)
                 status, payload, headers = stub.responses.pop(0) if len(stub.responses) > 1 else stub.responses[0]
                 raw = json.dumps(payload).encode()
                 self.send_response(status)
@@ -27,6 +30,8 @@ class Stub:
                     self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(raw)
+
+            do_GET = do_POST
 
             def log_message(self, *a):
                 pass

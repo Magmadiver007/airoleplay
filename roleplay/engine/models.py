@@ -31,9 +31,12 @@ DEFAULT_COSTS: dict[ActionType, int] = {
     ActionType.END_TURN: 0,
 }
 
-# Two different characters using the same target in one round is a conflict
-# that the game master has to resolve.
-CONTESTED_TYPES = {ActionType.USE}
+# Different characters going for the same target in one round is a conflict that is
+# resolved by a d20 roll at the end of the round:
+#   use  - the winner's action succeeds, the others fail (posts are held until then);
+#   talk - only a paid conversation start counts; the winner gets the target's attention.
+CONTESTED_TYPES = {ActionType.USE, ActionType.TALK}
+HELD_TYPES = {ActionType.USE}   # published only when the round's conflicts are resolved
 
 _TARGET_REQUIRED = {ActionType.TALK, ActionType.USE, ActionType.EXAMINE}
 
@@ -49,6 +52,7 @@ class AgentAction(BaseModel):
     target: str = ""
     post: str = ""
     intent: str = ""
+    private: bool = False   # whisper: only for a "talk" to a character; seen by the addressee and the GM
 
     @model_validator(mode="after")
     def _check_target(self):

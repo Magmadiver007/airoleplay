@@ -79,3 +79,25 @@ def test_calls_per_round_budget(conn):
         r.complete(role="x", system="s", messages=MSG, operation_id=str(i), campaign_id=cid, round_id=1)
     with pytest.raises(BudgetExceeded):
         r.complete(role="x", system="s", messages=MSG, operation_id="3", campaign_id=cid, round_id=1)
+
+
+def test_failed_attempts_count_against_the_round_budget(conn):
+    cid, _ = make_campaign(conn, max_calls_per_round=2)
+    with conn:
+        conn.execute("INSERT INTO rounds(id, campaign_id, number) VALUES (1, ?, 1)", (cid,))
+    prov = FakeProvider([TransientProviderError("sбой"), "ok", "never"])
+    r = router(conn, {"a": prov})
+    r.complete(role="x", system="s", messages=MSG, operation_id="1", campaign_id=cid, round_id=1)  # error + ok = 2 calls
+    with pytest.raises(BudgetExceeded):
+        r.complete(role="x", system="s", messages=MSG, operation_id="2", campaign_id=cid, round_id=1)
+    assert len(prov.calls) == 2
+
+
+def test_unknown_price_is_flagged_not_treated_as_free(conn):
+    prov = FakeProvider.cycle(["x"], name="a")
+    r = router(conn, {"a": prov}, prices={("a", "priced"): (1.0, 1.0)})
+    r.complete(role="x", system="s", messages=MSG, operation_id="1")                      # default model: no price
+    r.roles["cheap"] = ModelRef("a", "priced")
+    r.complete(role="cheap", system="s", messages=MSG, operation_id="2")
+    rows = [(x["model"], x["cost_known"]) for x in conn.execute("SELECT model, cost_known FROM llm_requests ORDER BY id")]
+    assert rows == [("m-default", 0), ("priced", 1)]

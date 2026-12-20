@@ -114,5 +114,8 @@ def build_router(
         provider, _, model = key.partition("/")
         prices[(provider, model)] = (p_in / 1000, p_out / 1000)  # router wants per 1k tokens
 
+    router_kwargs.setdefault("timeout", float(config.get("timeout_seconds", 60)))
+    if "max_retries" in config:
+        router_kwargs.setdefault("max_retries", int(config["max_retries"]))
     return ModelRouter(conn, providers, default, roles=roles, personal=personal,
                        prices=prices, sleep=sleep, **router_kwargs)

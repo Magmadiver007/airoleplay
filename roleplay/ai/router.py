@@ -34,6 +34,7 @@ class ModelRouter:
         personal: dict[int, ModelRef] | None = None,
         prices: dict[tuple[str, str], tuple[float, float]] | None = None,  # per 1k tokens (in, out)
         max_retries: int = 2,
+        timeout: float = 60.0,
         sleep: Callable[[float], None] = time.sleep,
     ):
         self.conn = conn
@@ -43,6 +44,7 @@ class ModelRouter:
         self.personal = personal or {}
         self.prices = prices or {}
         self.max_retries = max_retries
+        self.timeout = timeout
         self._sleep = sleep
 
     def resolve(self, role: str, character_id: int | None = None) -> ModelRef:
@@ -65,8 +67,8 @@ class ModelRouter:
                 raise BudgetExceeded(f"campaign cost limit reached ({spent:.4f} >= {max_cost})")
         max_calls = settings.get("max_calls_per_round")
         if max_calls is not None and round_id is not None:
-            calls = self.conn.execute(
-                "SELECT COUNT(*) FROM llm_requests WHERE round_id = ? AND status = 'ok'",
+            calls = self.conn.execute(  # every real attempt counts, failed ones too
+                "SELECT COUNT(*) FROM llm_requests WHERE round_id = ?",
                 (round_id,),
             ).fetchone()[0]
             if calls >= max_calls:
@@ -116,7 +118,8 @@ class ModelRouter:
             started = time.perf_counter()
             try:
                 resp = provider.complete(
-                    model=ref.model, system=system, messages=messages, json_mode=json_mode
+                    model=ref.model, system=system, messages=messages, json_mode=json_mode,
+                    timeout=self.timeout,
                 )
             except TransientProviderError as e:
                 self._log(**base, status="error", error=str(e),
@@ -134,6 +137,7 @@ class ModelRouter:
                 **base, status="ok", response=resp.text,
                 input_tokens=resp.usage.input_tokens, output_tokens=resp.usage.output_tokens,
                 cost=self._cost(ref, resp.usage.input_tokens, resp.usage.output_tokens),
+                cost_known=int((ref.provider, ref.model) in self.prices),  # 0: price not configured
                 latency_ms=int((time.perf_counter() - started) * 1000),
             )
             return resp.text

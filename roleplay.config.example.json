@@ -7,5 +7,14 @@
       "max_output_tokens": 2048
     }
   },
-  "default": {"provider": "gemini", "model": "gemini-3.8-flash"}
+  "default": {
+    "provider": "gemini",
+    "model": "gemini-3.8-flash"
+  },
+  "prices_per_1m": {
+    "gemini/gemini-3.8-flash": [
+      0.0,
+      0.0
+    ]
+  }
 }
