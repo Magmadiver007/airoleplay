@@ -53,12 +53,17 @@ class ModelRouter:
         return self.roles.get(role, self.default)
 
     # -- budget ---------------------------------------------------------
-    def _check_budget(self, campaign_id: int | None, round_id: int | None) -> None:
+    def _check_budget(self, campaign_id: int | None, round_id: int | None, ref: ModelRef) -> None:
         if campaign_id is None:
             return
         settings = repo.get_campaign(self.conn, campaign_id)["settings"]
         max_cost = settings.get("max_cost")
         if max_cost is not None:
+            if (ref.provider, ref.model) not in self.prices:
+                raise BudgetExceeded(
+                    f"задан max_cost, но для модели {ref.provider}/{ref.model} не настроена цена "
+                    f"(prices_per_1m): расходы нельзя контролировать"
+                )
             spent = self.conn.execute(
                 "SELECT COALESCE(SUM(cost), 0) FROM llm_requests WHERE campaign_id = ?",
                 (campaign_id,),
@@ -105,7 +110,6 @@ class ModelRouter:
         if done is not None:
             return done["response"]
 
-        self._check_budget(campaign_id, round_id)
         ref = self.resolve(role, character_id)
         provider = self.providers[ref.provider]
         base = dict(
@@ -115,6 +119,7 @@ class ModelRouter:
 
         last_error: ProviderError | None = None
         for attempt in range(self.max_retries + 1):
+            self._check_budget(campaign_id, round_id, ref)   # before every real request, retries included
             started = time.perf_counter()
             try:
                 resp = provider.complete(

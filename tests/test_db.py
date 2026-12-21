@@ -67,18 +67,19 @@ def test_old_database_is_migrated_without_losing_data(tmp_path):
     path = str(tmp_path / "old.db")
     _v1_database(path)
     c = connect(path)
-    assert c.execute("PRAGMA user_version").fetchone()[0] == 2
-    assert c.execute("SELECT body, visibility FROM posts").fetchone()[:] == ("Старый пост", "public")
+    from roleplay.db.schema import SCHEMA_VERSION
+    assert c.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+    assert c.execute("SELECT body, visibility, is_chapter FROM posts").fetchone()[:] == ("Старый пост", "public", 0)
     assert c.execute("SELECT cost, cost_known FROM llm_requests").fetchone()[:] == (0.5, 1)
     assert repo.get_character(c, 1)["name"] == "Ана"
     c.execute("SELECT * FROM conflicts"), c.execute("SELECT * FROM post_viewers")   # new tables exist
     c.close()
-    assert connect(path).execute("PRAGMA user_version").fetchone()[0] == 2           # idempotent
+    assert connect(path).execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION   # idempotent
 
 
 def test_new_database_gets_latest_version(conn):
     from roleplay.db.schema import SCHEMA_VERSION
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 2
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION >= 3
 
 
 def test_database_from_the_future_is_refused(tmp_path):

@@ -97,6 +97,7 @@ class RoundEngine:
         self.dice = dice or Dice()
         self.modifier_for = modifier_for or (lambda character_id, kind, key: 0)  # hook for future modifiers
         self.last_error = ""  # why the last play_round/step stopped (budget, provider failure)
+        self.waiting_for: int | None = None  # character id the round waits for (a human player)
 
     # ---- rounds -------------------------------------------------------
     def current_round(self, campaign_id: int) -> dict | None:
@@ -144,7 +145,7 @@ class RoundEngine:
         else:
             text = f"Раунд {rnd['number']}."
         with self.conn:
-            post_id = repo.add_post(self.conn, cid, round_id, text, kind="gm")
+            post_id = repo.add_post(self.conn, cid, round_id, text, kind="gm", is_chapter=True)
             self.conn.execute(
                 "UPDATE rounds SET status = 'action', narration_post_id = ? WHERE id = ?",
                 (post_id, round_id),
@@ -222,6 +223,7 @@ class RoundEngine:
         if actor not in self.deciders:
             who = repo.get_character(self.conn, actor)
             if who["is_human"]:
+                self.waiting_for = actor
                 return StepResult("waiting_human", str(actor))
             raise EngineConfigError(
                 f"персонаж «{who['name']}» не отмечен как человек, но для него не настроен decider"
@@ -236,6 +238,16 @@ class RoundEngine:
             return StepResult("paused", str(e))
         status = self._apply(rnd, actor, action, slots, note)
         return StepResult("acted", status)
+
+    def decision_request(self, round_id: int, character_id: int, attempt: int = 0,
+                         last_error: str | None = None) -> DecisionRequest:
+        rnd = self._round(round_id)
+        return DecisionRequest(
+            campaign_id=rnd["campaign_id"], round_id=round_id, round_number=rnd["number"],
+            slot=self._scalar("SELECT COUNT(*) FROM actions WHERE round_id = ?", round_id),
+            character_id=character_id, ap_left=repo.get_state(self.conn, character_id)["ap"],
+            attempt=attempt, last_error=last_error,
+        )
 
     def submit_action(self, round_id: int, character_id: int, raw: str) -> str:
         """Entry point for a human player. Raises ActionParseError on bad input."""
@@ -419,6 +431,8 @@ class RoundEngine:
         names = {c["id"]: c["name"] for c in repo.list_characters(self.conn, cid, active_only=False)}
 
         for (kind, key), acts in groups.items():
+            if kind == "talk" and not key.startswith("npc:"):
+                continue   # characters do not fight over each other's attention, only over NPCs
             by_char: dict[int, list[dict]] = {}
             for a in acts:
                 by_char.setdefault(a["character_id"], []).append(a)

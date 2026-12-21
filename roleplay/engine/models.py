@@ -34,7 +34,7 @@ DEFAULT_COSTS: dict[ActionType, int] = {
 # Different characters going for the same target in one round is a conflict that is
 # resolved by a d20 roll at the end of the round:
 #   use  - the winner's action succeeds, the others fail (posts are held until then);
-#   talk - only a paid conversation start counts; the winner gets the target's attention.
+#   talk - only a paid conversation start with an NPC counts; the winner gets the NPC's attention.
 CONTESTED_TYPES = {ActionType.USE, ActionType.TALK}
 HELD_TYPES = {ActionType.USE}   # published only when the round's conflicts are resolved
 

@@ -17,6 +17,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "max_actions_per_round": 8,  # per character, free talk lines included
     "premise": "",               # setting of the campaign, known to everybody
     "style": "",                 # tone and content rules for the game master and characters
+    "narration_style": "book",   # preset (book, noir, chronicle, epic, fairytale) or free text
+    "narration_length": "medium",  # short | medium | long
     "max_calls_per_round": None, # LLM call budget per round
     "max_cost": None,            # total LLM cost budget for the campaign
     "seed": 0,                   # makes turn order reproducible
@@ -120,13 +122,14 @@ def add_post(
     action_id: int | None = None,
     visibility: str = "public",
     viewers: tuple[int, ...] | set[int] = (),
+    is_chapter: bool = False,
 ) -> int:
     """visibility 'public' is seen by everybody; 'restricted' only by the author and `viewers`
     (the game master sees everything)."""
     cur = conn.execute(
-        "INSERT INTO posts(campaign_id, round_id, author_id, kind, body, action_id, visibility)"
-        " VALUES (?,?,?,?,?,?,?)",
-        (campaign_id, round_id, author_id, kind, body, action_id, visibility),
+        "INSERT INTO posts(campaign_id, round_id, author_id, kind, body, action_id, visibility, is_chapter)"
+        " VALUES (?,?,?,?,?,?,?,?)",
+        (campaign_id, round_id, author_id, kind, body, action_id, visibility, int(is_chapter)),
     )
     for viewer in viewers:
         conn.execute("INSERT OR IGNORE INTO post_viewers(post_id, character_id) VALUES (?, ?)",
@@ -139,7 +142,7 @@ def feed(conn: sqlite3.Connection, campaign_id: int, limit: int | None = None,
     """Posts in order. viewer_id=None is the game master's view (everything);
     otherwise only what that character may see."""
     sql = (
-        "SELECT p.id, p.round_id, p.kind, p.body, p.visibility, COALESCE(c.name, 'Мастер') AS author,"
+        "SELECT p.id, p.round_id, p.kind, p.body, p.visibility, p.is_chapter, COALESCE(c.name, 'Мастер') AS author,"
         " r.number AS round_number FROM posts p"
         " LEFT JOIN characters c ON c.id = p.author_id"
         " LEFT JOIN rounds r ON r.id = p.round_id"
@@ -149,6 +152,24 @@ def feed(conn: sqlite3.Connection, campaign_id: int, limit: int | None = None,
     )
     rows = [dict(r) for r in conn.execute(sql, (campaign_id, viewer_id, viewer_id, viewer_id))]
     return rows[-limit:] if limit else rows
+
+
+def chapters(conn: sqlite3.Connection, campaign_id: int, limit: int = 3) -> list[dict]:
+    """The game master's chapters (the book so far), oldest first, last `limit` of them."""
+    rows = conn.execute(
+        "SELECT p.id, p.round_id, r.number AS round_number, p.body FROM posts p"
+        " LEFT JOIN rounds r ON r.id = p.round_id"
+        " WHERE p.campaign_id = ? AND p.is_chapter = 1 ORDER BY p.id", (campaign_id,),
+    ).fetchall()
+    return [dict(r) for r in rows][-limit:]
+
+
+def round_posts(conn: sqlite3.Connection, campaign_id: int, round_id: int,
+                viewer_id: int | None = None, limit: int | None = None) -> list[dict]:
+    """Posts of one round that the viewer may see, chapters excluded."""
+    posts = [p for p in feed(conn, campaign_id, viewer_id=viewer_id)
+             if p["round_id"] == round_id and not p["is_chapter"]]
+    return posts[-limit:] if limit else posts
 
 
 def get_world(conn: sqlite3.Connection, campaign_id: int, key: str, default: str = "") -> str:

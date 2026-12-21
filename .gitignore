@@ -7,4 +7,3 @@ __pycache__/
 *.db-shm
 .idea/
 .env
-roleplay.config.json

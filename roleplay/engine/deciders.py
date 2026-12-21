@@ -38,10 +38,11 @@ _NOTE_TEXT = {
 
 
 class ModelDecider:
-    def __init__(self, router: ModelRouter, role: str = "character", recent_posts: int = 10):
+    def __init__(self, router: ModelRouter, role: str = "character", recent_posts: int = 12, chapters: int = 3):
         self.router = router
         self.role = role
-        self.recent_posts = recent_posts
+        self.recent_posts = recent_posts   # posts of the current round shown to the character
+        self.chapters = chapters           # last chapters of the book shown to the character
 
     def _own_actions(self, req: DecisionRequest) -> str:
         rows = self.router.conn.execute(
@@ -66,15 +67,20 @@ class ModelDecider:
             f"Ты персонаж ролевой игры: {c['name']}.{world}{style}\n"
             f"Биография: {c['bio']}\nХарактер: {c['personality']}\n"
             f"Манера речи: {c['speech_style']}\nЦели: {c['goals']}\nТвои секреты: {c['secrets']}\n\n"
-            "Правила: пиши от первого лица и в своей манере; знаешь только то, что видишь в ленте; "
+            "Правила: пиши от первого лица и в своей манере; знаешь только то, что написано в главах и в событиях раунда; "
             "действуй ради своих целей; не повторяй свои прошлые реплики, а если сказать или сделать "
             f"нечего, выбери end_turn.\n\n{_FORMAT}"
         )
-        feed = repo.feed(conn, req.campaign_id, limit=self.recent_posts, viewer_id=req.character_id)
-        history = "\n".join(f"[{p['author']}] {p['body']}" for p in feed) or "(пока пусто)"
+        story = "\n\n".join(
+            f"[Глава {c['round_number']}] {c['body']}" for c in repo.chapters(conn, req.campaign_id, self.chapters)
+        ) or "(история только начинается)"
+        events = repo.round_posts(conn, req.campaign_id, req.round_id, req.character_id, self.recent_posts)
+        happening = "\n".join(f"[{p['author']}] {p['body']}" for p in events) or "(пока ничего не произошло)"
         user = (
             f"Раунд {req.round_number}. Осталось очков действий: {req.ap_left}.\n\n"
-            f"Последние посты:\n{history}\n\nТвои действия в этом раунде:\n{self._own_actions(req)}\n\nВыбери действие."
+            f"История до сих пор (главы мастера):\n{story}\n\n"
+            f"События этого раунда:\n{happening}\n\n"
+            f"Твои действия в этом раунде:\n{self._own_actions(req)}\n\nВыбери действие."
         )
         if req.last_error:
             user += f"\n\nПрошлый ответ не подошёл: {req.last_error}. Исправь."

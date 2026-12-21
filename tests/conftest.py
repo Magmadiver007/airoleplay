@@ -63,3 +63,9 @@ class ScriptedDice:
         self.calls.append((character_id, ctx))
         queue = self.rolls[character_id]
         return queue.pop(0) if len(queue) > 1 else queue[0]
+
+
+def add_penguinni(conn, campaign_id):
+    """The stand-in for a live player: marked human, so the engine waits for her via submit_action."""
+    from roleplay.cast import PENGUINNI
+    return repo.add_character(conn, campaign_id, **PENGUINNI)

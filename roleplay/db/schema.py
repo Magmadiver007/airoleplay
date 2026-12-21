@@ -31,6 +31,9 @@ MIGRATIONS: dict[int, str] = {
         PRIMARY KEY (conflict_id, character_id)
     );
     """,
+    3: """
+    ALTER TABLE posts ADD COLUMN is_chapter INTEGER NOT NULL DEFAULT 0;
+    """,
 }
 SCHEMA_VERSION = max([1, *MIGRATIONS])
 
