@@ -255,3 +255,15 @@ def test_openai_compat_max_tokens_parameter_name_is_configurable(stub):
     prov.complete(model="m", system="", messages=MSGS)
     body = stub.requests[0]["body"]
     assert body["max_completion_tokens"] == 50 and "max_tokens" not in body
+
+
+def test_environment_proxy_is_used_by_default(stub, monkeypatch):
+    """Containers get the proxy from HTTP_PROXY/HTTPS_PROXY in .env: no provider option needed."""
+    monkeypatch.setenv("HTTP_PROXY", stub.url)
+    monkeypatch.setenv("http_proxy", stub.url)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    stub.reply(200, {"choices": [{"message": {"content": "ok"}}]})
+    prov = OpenAICompatibleProvider("http://example.invalid/v1")
+    assert prov.complete(model="m", system="", messages=MSGS).text == "ok"
+    assert stub.requests[0]["path"] == "http://example.invalid/v1/chat/completions"

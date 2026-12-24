@@ -1,0 +1,26 @@
+# Run from the folder that contains this file.
+#   docker compose run --rm game <module> <arguments>
+# Examples:
+#   docker compose run --rm game roleplay.live_demo --config /config/roleplay.config.json --db /data/main.db --resume --rounds 3
+#   docker compose run --rm game roleplay.live_demo --config /config/roleplay.config.json --db /data/main.db --resume --play Пингвинни
+#   docker compose run --rm game roleplay.characters --db /data/main.db list
+#   docker compose run --rm game roleplay.stats --db /data/main.db
+#   docker compose run --rm game roleplay.backup backup --db /data/main.db --to /backups --keep 14
+# Without a command, the default below plays 3 rounds: it starts a new campaign if /data/main.db is
+# empty, otherwise it continues the last one.
+services:
+  game:
+    build: .
+    image: airoleplay:latest
+    user: "${PUID:-1026}:${PGID:-100}"      # a DSM user that may write to ./data and ./backups (see `id`)
+    env_file: .env                           # GEMINI_API_KEY, HTTPS_PROXY, ...
+    environment:
+      TZ: "${TZ:-Europe/Moscow}"
+    volumes:
+      - ./data:/data
+      - ./config:/config:ro
+      - ./backups:/backups
+    stdin_open: true
+    tty: true
+    restart: "no"                            # a game run is a job, not a service
+    command: ["roleplay.live_demo", "--config", "/config/roleplay.config.json", "--db", "/data/main.db", "--resume", "--rounds", "3"]

@@ -1,6 +1,7 @@
 """Model routing, retries, logging, budget and idempotency."""
 from __future__ import annotations
 
+import random
 import time
 from dataclasses import dataclass
 from typing import Callable
@@ -35,6 +36,8 @@ class ModelRouter:
         prices: dict[tuple[str, str], tuple[float, float]] | None = None,  # per 1k tokens (in, out)
         max_retries: int = 2,
         timeout: float = 60.0,
+        jitter: float = 0.0,                       # random extra pause (seconds) before a retry
+        rng: random.Random | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ):
         self.conn = conn
@@ -45,6 +48,8 @@ class ModelRouter:
         self.prices = prices or {}
         self.max_retries = max_retries
         self.timeout = timeout
+        self.jitter = jitter
+        self._rng = rng or random.Random()
         self._sleep = sleep
 
     def resolve(self, role: str, character_id: int | None = None) -> ModelRef:
@@ -131,7 +136,7 @@ class ModelRouter:
                           latency_ms=int((time.perf_counter() - started) * 1000))
                 last_error = e
                 if attempt < self.max_retries:
-                    wait = max(2 ** attempt, e.retry_after or 0)
+                    wait = max(2 ** attempt, e.retry_after or 0) + self._rng.uniform(0, self.jitter)
                     self._sleep(min(wait, 60))
                 continue
             except ProviderError as e:

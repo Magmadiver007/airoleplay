@@ -10,6 +10,8 @@ import json
 import sqlite3
 from typing import Any
 
+from ..text import tokens
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "ap_per_round": 4,
     "free_talk_limit": 3,        # free lines in an already started conversation
@@ -202,3 +204,158 @@ def conflicts_for_round(conn: sqlite3.Connection, round_id: int) -> list[dict]:
         out.append({"id": c["id"], "kind": c["kind"], "target": c["target"], "winner": winner,
                     "entries": [{**e, "total": e["roll"] + e["modifier"]} for e in entries]})
     return out
+
+
+# ---- characters: editing ------------------------------------------------------------------
+CHARACTER_TEXT_FIELDS = ("name", "bio", "personality", "speech_style", "goals", "secrets")
+
+
+def update_character(conn: sqlite3.Connection, character_id: int, **fields: Any) -> None:
+    allowed = {*CHARACTER_TEXT_FIELDS, "is_human", "active"}
+    unknown = set(fields) - allowed
+    if unknown:
+        raise ValueError(f"unknown character fields: {sorted(unknown)}")
+    if not fields:
+        return
+    values = [int(v) if k in ("is_human", "active") else v for k, v in fields.items()]
+    with conn:
+        conn.execute(f"UPDATE characters SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+                     (*values, character_id))
+
+
+# ---- NPCs: named non-player characters, led by the game master ----------------------------------
+NPC_STATUSES = ("hidden", "active", "gone", "dead")   # hidden: exists, not yet introduced to the players
+NPC_TEXT_FIELDS = ("name", "aliases", "role", "description", "personality", "speech_style",
+                   "backstory", "goals", "secrets", "location")
+
+
+def add_npc(conn: sqlite3.Connection, campaign_id: int, name: str, *, status: str = "active", **fields: str) -> int:
+    unknown = set(fields) - set(NPC_TEXT_FIELDS)
+    if unknown or status not in NPC_STATUSES or not name.strip():
+        raise ValueError(f"bad NPC: unknown fields {sorted(unknown)}, status {status!r}, name {name!r}")
+    cols = ["campaign_id", "name", "status", *fields]
+    with conn:
+        cur = conn.execute(
+            f"INSERT INTO npcs({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+            (campaign_id, name.strip(), status, *fields.values()),
+        )
+    return cur.lastrowid
+
+
+def get_npc(conn: sqlite3.Connection, npc_id: int) -> dict:
+    row = conn.execute("SELECT * FROM npcs WHERE id = ?", (npc_id,)).fetchone()
+    if row is None:
+        raise KeyError(f"npc {npc_id} not found")
+    return dict(row)
+
+
+def list_npcs(conn: sqlite3.Connection, campaign_id: int, statuses: tuple[str, ...] | None = None) -> list[dict]:
+    rows = [dict(r) for r in conn.execute("SELECT * FROM npcs WHERE campaign_id = ? ORDER BY id", (campaign_id,))]
+    return [r for r in rows if statuses is None or r["status"] in statuses]
+
+
+def update_npc(conn: sqlite3.Connection, npc_id: int, **fields: str) -> None:
+    unknown = set(fields) - {*NPC_TEXT_FIELDS, "status"}
+    if unknown or ("status" in fields and fields["status"] not in NPC_STATUSES):
+        raise ValueError(f"bad NPC update: {fields}")
+    if not fields:
+        return
+    with conn:
+        conn.execute(f"UPDATE npcs SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?", (*fields.values(), npc_id))
+
+
+def npc_names(npc: dict) -> list[str]:
+    return [npc["name"], *[a.strip() for a in npc["aliases"].split(",") if a.strip()]]
+
+
+def find_npc(conn: sqlite3.Connection, campaign_id: int, text: str) -> dict | None:
+    """Resolve a free-form target ("десятник стражи") to a registered NPC by name or alias.
+    Exact match wins; otherwise one name must be contained in the other word-wise."""
+    wanted = text.strip().casefold()
+    if not wanted:
+        return None
+    wanted_tokens = tokens(wanted)
+    best, best_score = None, 0
+    for npc in list_npcs(conn, campaign_id):
+        for name in npc_names(npc):
+            if name.casefold() == wanted:
+                return npc
+            name_tokens = tokens(name)
+            if name_tokens and wanted_tokens and (name_tokens <= wanted_tokens or wanted_tokens <= name_tokens):
+                score = len(name_tokens & wanted_tokens)
+                if score > best_score:
+                    best, best_score = npc, score
+    return best
+
+
+# ---- facts: what the master has established, and what changed in each chapter ----------------------
+def add_fact(conn: sqlite3.Connection, campaign_id: int, round_id: int | None, kind: str, text: str) -> int:
+    if kind not in ("established", "change") or not text.strip():
+        raise ValueError(f"bad fact: {kind!r} {text!r}")
+    with conn:
+        cur = conn.execute("INSERT INTO facts(campaign_id, round_id, kind, text) VALUES (?,?,?,?)",
+                           (campaign_id, round_id, kind, text.strip()))
+    return cur.lastrowid
+
+
+def list_facts(conn: sqlite3.Connection, campaign_id: int, kind: str | None = None, limit: int | None = None,
+               round_id: int | None = None) -> list[dict]:
+    sql, args = "SELECT * FROM facts WHERE campaign_id = ?", [campaign_id]
+    if kind:
+        sql, args = sql + " AND kind = ?", args + [kind]
+    if round_id is not None:
+        sql, args = sql + " AND round_id = ?", args + [round_id]
+    rows = [dict(r) for r in conn.execute(sql + " ORDER BY id", args)]
+    return rows[-limit:] if limit else rows
+
+
+# ---- clocks: threats that tick down by themselves, whatever the players do ----------------------------
+def add_clock(conn: sqlite3.Connection, campaign_id: int, name: str, rounds: int, *, consequence: str = "",
+              description: str = "", created_round: int = 0) -> int:
+    if not name.strip() or rounds < 1:
+        raise ValueError("a clock needs a name and at least one round")
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO clocks(campaign_id, name, description, consequence, rounds_left, created_round)"
+            " VALUES (?,?,?,?,?,?)", (campaign_id, name.strip(), description, consequence, int(rounds), created_round))
+    return cur.lastrowid
+
+
+def list_clocks(conn: sqlite3.Connection, campaign_id: int, status: str | None = None) -> list[dict]:
+    rows = [dict(r) for r in conn.execute("SELECT * FROM clocks WHERE campaign_id = ? ORDER BY id", (campaign_id,))]
+    return [r for r in rows if status is None or r["status"] == status]
+
+
+def find_clock(conn: sqlite3.Connection, campaign_id: int, name: str) -> dict | None:
+    wanted = name.strip().casefold()
+    return next((c for c in list_clocks(conn, campaign_id) if c["name"].casefold() == wanted), None)
+
+
+def update_clock(conn: sqlite3.Connection, clock_id: int, action: str) -> None:
+    """stop: the threat is gone; delay: one more round; advance: one round closer."""
+    delta = {"delay": 1, "advance": -1}.get(action)
+    with conn:
+        if action == "stop":
+            conn.execute("UPDATE clocks SET status = 'stopped' WHERE id = ? AND status = 'active'", (clock_id,))
+        elif delta is not None:
+            conn.execute("UPDATE clocks SET rounds_left = MAX(1, rounds_left + ?) WHERE id = ? AND status = 'active'",
+                         (delta, clock_id))
+        else:
+            raise ValueError(f"unknown clock action {action!r}")
+
+
+def tick_clocks(conn: sqlite3.Connection, campaign_id: int, round_number: int) -> list[dict]:
+    """Called when chapter `round_number` is written. Every active clock created earlier loses one round,
+    once per round (safe to call again). Returns the clocks that fire in this chapter."""
+    with conn:
+        for c in conn.execute("SELECT id, rounds_left FROM clocks WHERE campaign_id = ? AND status = 'active'"
+                              " AND created_round < ? AND last_tick_round < ?",
+                              (campaign_id, round_number, round_number)).fetchall():
+            left = c["rounds_left"] - 1
+            if left <= 0:
+                conn.execute("UPDATE clocks SET rounds_left = 0, status = 'fired', fired_round = ?, last_tick_round = ?"
+                             " WHERE id = ?", (round_number, round_number, c["id"]))
+            else:
+                conn.execute("UPDATE clocks SET rounds_left = ?, last_tick_round = ? WHERE id = ?",
+                             (left, round_number, c["id"]))
+    return [c for c in list_clocks(conn, campaign_id, "fired") if c["fired_round"] == round_number]

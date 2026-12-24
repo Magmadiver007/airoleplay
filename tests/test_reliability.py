@@ -120,3 +120,20 @@ def test_crash_after_model_reply_does_not_cost_a_second_model_call(conn):
     assert len(prov.calls) == 1                                # the saved reply was reused
     assert repo.get_state(conn, a)["ap"] == 3                  # AP spent exactly once
     assert [p["body"] for p in repo.round_posts(conn, cid, round_id)] == ["Смотрю на дверь."]
+
+
+def test_retry_pause_gets_random_jitter(conn):
+    import random
+    slept = []
+    prov = FakeProvider([TransientProviderError("a"), TransientProviderError("b"), "ok"])
+    r = ModelRouter(conn, {"p": prov}, ModelRef("p", "m"), sleep=slept.append, jitter=1.0, rng=random.Random(5))
+    assert r.complete(role="x", system="s", messages=MSG, operation_id="op") == "ok"
+    assert 1.0 <= slept[0] <= 2.0 and 2.0 <= slept[1] <= 3.0 and slept[0] != 1.0       # base 1 s and 2 s plus up to 1 s
+    assert slept == sorted(set(slept))
+
+
+def test_config_sets_a_default_jitter(conn):
+    from roleplay.ai import build_router
+    cfg = {"providers": {"f": {"type": "fake"}}, "default": {"provider": "f", "model": "m"}}
+    assert build_router(conn, cfg, env={}).jitter == 1.0
+    assert build_router(conn, {**cfg, "retry_jitter": 0}, env={}).jitter == 0.0

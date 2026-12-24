@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
 
 # Version 1 is SCHEMA below; every later version is a migration applied in order.
 MIGRATIONS: dict[int, str] = {
@@ -33,6 +34,47 @@ MIGRATIONS: dict[int, str] = {
     """,
     3: """
     ALTER TABLE posts ADD COLUMN is_chapter INTEGER NOT NULL DEFAULT 0;
+    """,
+    4: """
+    CREATE TABLE npcs (
+        id           INTEGER PRIMARY KEY,
+        campaign_id  INTEGER NOT NULL REFERENCES campaigns(id),
+        name         TEXT NOT NULL,
+        aliases      TEXT NOT NULL DEFAULT '',
+        role         TEXT NOT NULL DEFAULT '',
+        description  TEXT NOT NULL DEFAULT '',
+        personality  TEXT NOT NULL DEFAULT '',
+        speech_style TEXT NOT NULL DEFAULT '',
+        backstory    TEXT NOT NULL DEFAULT '',
+        goals        TEXT NOT NULL DEFAULT '',
+        secrets      TEXT NOT NULL DEFAULT '',
+        location     TEXT NOT NULL DEFAULT '',
+        status       TEXT NOT NULL DEFAULT 'active',
+        UNIQUE (campaign_id, name)
+    );
+    """,
+    5: """
+    CREATE TABLE facts (
+        id          INTEGER PRIMARY KEY,
+        campaign_id INTEGER NOT NULL REFERENCES campaigns(id),
+        round_id    INTEGER REFERENCES rounds(id),
+        kind        TEXT NOT NULL CHECK (kind IN ('established', 'change')),
+        text        TEXT NOT NULL,
+        created_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE clocks (
+        id              INTEGER PRIMARY KEY,
+        campaign_id     INTEGER NOT NULL REFERENCES campaigns(id),
+        name            TEXT NOT NULL,
+        description     TEXT NOT NULL DEFAULT '',
+        consequence     TEXT NOT NULL DEFAULT '',
+        rounds_left     INTEGER NOT NULL,
+        status          TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'fired', 'stopped')),
+        created_round   INTEGER NOT NULL DEFAULT 0,
+        last_tick_round INTEGER NOT NULL DEFAULT 0,
+        fired_round     INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (campaign_id, name)
+    );
     """,
 }
 SCHEMA_VERSION = max([1, *MIGRATIONS])
@@ -214,6 +256,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
 
 
 def connect(path: str = ":memory:") -> sqlite3.Connection:
+    if path != ":memory:":
+        Path(path).expanduser().parent.mkdir(parents=True, exist_ok=True)   # e.g. /data/ or campaigns/
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")

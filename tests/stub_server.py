@@ -29,7 +29,10 @@ class Stub:
                 for k, v in headers.items():
                     self.send_header(k, v)
                 self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.wfile.write(raw)
+                except OSError:
+                    pass   # the client gave up (timeout tests)
 
             do_GET = do_POST
 

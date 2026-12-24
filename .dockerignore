@@ -1,0 +1,15 @@
+.git
+.venv
+.idea
+__pycache__
+*.pyc
+*.egg-info
+.pytest_cache
+*.db
+*.db-wal
+*.db-shm
+roleplay.config.json
+.env
+data
+backups
+tests

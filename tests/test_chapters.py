@@ -8,7 +8,7 @@ from tests.conftest import ScriptedDice, act, make_campaign, scripted
 
 
 def chapter_reply(text):
-    return json.dumps({"scene": text, "notes": "заметки"}, ensure_ascii=False)
+    return json.dumps({"scene": text, "notes": "заметки", "changes": ["мир изменился"]}, ensure_ascii=False)
 
 
 def make_router(conn, script, name="p"):
@@ -119,3 +119,39 @@ def test_two_characters_talking_to_the_same_character_do_not_roll_dice(conn):
     round_id, _ = eng.play_round(cid)
     assert eng.conflicts(round_id) == []
     assert all(r["status"] == "accepted" for r in conn.execute("SELECT status FROM actions WHERE action_type = 'talk'"))
+
+
+# ---- chapters are public: secrets stay out of the public part of the prompt ----------------
+def test_master_prompt_separates_public_cast_from_inner_world(conn):
+    cid, (a, b) = make_campaign(conn)
+    with conn:
+        conn.execute("UPDATE characters SET secrets = 'Тайно должен денег ростовщику', goals = 'добыть монету', bio = 'Наёмник.' WHERE id = ?", (a,))
+    prov, eng = play(conn, cid, [chapter_reply("Г1.")], {a: scripted([]), b: scripted([])})
+    eng.play_round(cid)
+    system, user = prov.calls[0]["system"], prov.calls[0]["messages"][0].content
+    public, inner = user.split("Внутренний мир участников")
+    assert "Наёмник." in public and "ростовщику" not in public and "добыть монету" not in public
+    assert "ростовщику" in inner and "НЕ озвучивать" in inner[:80]
+    assert "ГЛАВА ПУБЛИЧНА" in system and "никогда не озвучивай" in system
+
+
+def test_penguinni_is_described_as_a_person():
+    from roleplay.cast import PENGUINNI
+    assert "человек, не птица" in PENGUINNI["bio"] and PENGUINNI["is_human"] is True
+
+
+def test_character_is_warned_about_its_own_habits(conn):
+    cid, (a, b) = make_campaign(conn)
+    rid = conn.execute("INSERT INTO rounds(campaign_id, number) VALUES (?, 1)", (cid,)).lastrowid
+    with conn:
+        for i in range(5):
+            conn.execute("INSERT INTO actions(round_id, character_id, operation_id, action_type, post, status)"
+                         " VALUES (?, ?, ?, 'examine', ?, 'accepted')",
+                         (rid, a, f"h{i}", f"Хватит с меня этого шарфа, тема {i}. Я кутаюсь в шарф."))
+    prov = FakeProvider.cycle([act("end_turn")], name="c")
+    router = ModelRouter(conn, {"c": prov}, ModelRef("c", "m"), sleep=lambda s: None)
+    ModelDecider(router)(DecisionRequest(cid, rid, 1, 60, a, 3))
+    prompt = prov.calls[0]["messages"][0].content
+    assert "Ты повторяешься" in prompt and "хватит с" in prompt and "шарф" in prompt
+    ModelDecider(router)(DecisionRequest(cid, rid, 1, 61, b, 3))     # another character has no such history
+    assert "Ты повторяешься" not in prov.calls[1]["messages"][0].content

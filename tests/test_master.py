@@ -10,7 +10,7 @@ from tests.conftest import ScriptedDice, act, make_campaign, scripted
 
 
 def gm_reply(scene, notes="Тайна: торговец связан с гильдией"):
-    return json.dumps({"scene": scene, "notes": notes}, ensure_ascii=False)
+    return json.dumps({"scene": scene, "notes": notes, "changes": ["мир изменился"]}, ensure_ascii=False)
 
 
 def new_round(conn, cid, number):

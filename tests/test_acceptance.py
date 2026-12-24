@@ -53,7 +53,7 @@ class Game:
     def _gm_reply(self, *, model, system, messages):
         n = int(re.search(r"Раунд (\d+)", messages[0].content).group(1))
         return json.dumps({"scene": f"Глава {n}. {distinct_line(n * 11)}, и над портом сгущается вечер.",
-                           "notes": f"заметки после раунда {n}"}, ensure_ascii=False)
+                           "notes": f"заметки после раунда {n}", "changes": [f"изменение {n}"]}, ensure_ascii=False)
 
     # -- wiring ---------------------------------------------------------------------
     def setup(self, cid=None):
@@ -63,6 +63,7 @@ class Game:
                                                          "style": "Без грубости."})
             ids = [repo.add_character(conn, cid, **c) for c in CAST]
             ids.append(repo.add_character(conn, cid, **PENGUINNI))
+            repo.add_clock(conn, cid, "Срок", 3, consequence="Свёрток увозят.")
         else:
             ids = [c["id"] for c in repo.list_characters(conn, cid)]
         eli, ren, mira, pen = ids
@@ -130,6 +131,12 @@ def test_ten_round_campaign_with_restart_in_the_middle(tmp_path):
     pen = game.ids[3]
     assert pen not in game.engine.deciders
     assert conn.execute("SELECT COUNT(DISTINCT round_id) FROM actions WHERE character_id = ? AND action_type != 'end_turn'", (pen,)).fetchone()[0] == 10
+
+    # --- the world moves by itself: every chapter reports a change, the clock fired exactly once, in chapter 3
+    assert len(repo.list_facts(conn, cid, "change")) == 10
+    clock = repo.list_clocks(conn, cid)[0]
+    assert clock["status"] == "fired" and clock["fired_round"] == 3           # created before chapter 1, 3 rounds
+    assert conn.execute("SELECT COUNT(*) FROM llm_requests WHERE role = 'gm' AND status = 'ok'").fetchone()[0] == 10
 
     # --- secrets: nobody's private intent or notes ever reached a character prompt
     for prov in game.providers.values():

@@ -22,6 +22,7 @@ from typing import Callable
 
 from ..ai.base import BudgetExceeded, ProviderError
 from ..db import repo
+from ..text import tokens
 from .models import (
     DEFAULT_COSTS,
     HELD_TYPES,
@@ -399,11 +400,15 @@ class RoundEngine:
         return 0
 
     def _party_key(self, campaign_id: int, target: str) -> str:
-        """Character id (as str) if the target names a character, else an NPC key."""
+        """Who a conversation target is: a player character ('<id>'), a registered NPC ('npc:#<id>',
+        found by name or alias) or an unregistered extra ('npc:<text>')."""
         t = target.strip().casefold()
         for c in repo.list_characters(self.conn, campaign_id, active_only=False):
             if t == str(c["id"]) or t == c["name"].casefold():
                 return str(c["id"])
+        npc = repo.find_npc(self.conn, campaign_id, t)
+        if npc:
+            return f"npc:#{npc['id']}"
         return f"npc:{t}"
 
     # ---- conflicts: dice at the end of the round ---------------------------
@@ -429,6 +434,7 @@ class RoundEngine:
             a = dict(r)
             groups.setdefault((a["action_type"], self._contest_key(cid, a)), []).append(a)
         names = {c["id"]: c["name"] for c in repo.list_characters(self.conn, cid, active_only=False)}
+        self._merge_loose_npc_groups(groups)
 
         for (kind, key), acts in groups.items():
             if kind == "talk" and not key.startswith("npc:"):
@@ -443,9 +449,11 @@ class RoundEngine:
                 continue
 
             winner, last_roll, mods, history = self._roll_off(rid, settings, kind, key, by_char)
+            label_target = (repo.get_npc(self.conn, int(key.removeprefix("npc:#")))["name"]
+                            if key.startswith("npc:#") else acts[0]["target"])
             conflict_id = self.conn.execute(
                 "INSERT INTO conflicts(round_id, kind, target, winner_character_id) VALUES (?,?,?,?)",
-                (rid, kind, acts[0]["target"], winner),
+                (rid, kind, label_target, winner),
             ).lastrowid
             for ch, ch_acts in by_char.items():
                 self.conn.execute(
@@ -468,12 +476,28 @@ class RoundEngine:
                 for ch in by_char
             )
             repo.add_post(self.conn, cid, rid,
-                          f"🎲 {label} «{acts[0]['target']}»: {shown}. Побеждает {names[winner]}.", kind="gm")
+                          f"🎲 {label} «{label_target}»: {shown}. Побеждает {names[winner]}.", kind="gm")
             repo.add_event(self.conn, cid, rid, "conflict_resolved", {
-                "conflict_id": conflict_id, "kind": kind, "target": acts[0]["target"],
+                "conflict_id": conflict_id, "kind": kind, "target": label_target,
                 "winner_character_id": winner, "rolls": {str(ch): history[ch] for ch in by_char},
                 "modifiers": {str(ch): mods[ch] for ch in by_char},
             })
+
+    @staticmethod
+    def _merge_loose_npc_groups(groups: dict) -> None:
+        """Unregistered NPC targets that are variants of one name ("незнакомец" / "незнакомец в плаще")
+        belong to one contest: the shorter name's words must all occur in the longer one."""
+        loose = sorted((k for k in groups if k[0] == "talk" and k[1].startswith("npc:") and not k[1].startswith("npc:#")),
+                       key=lambda k: len(tokens(k[1][4:])))
+        canonical: list[tuple[str, str]] = []
+        for key in loose:
+            words = tokens(key[1][4:])
+            home = next((c for c in canonical if words and tokens(c[1][4:]) <= words), None)
+            if home is None:
+                canonical.append(key)
+            else:
+                groups[home].extend(groups.pop(key))
+                groups[home].sort(key=lambda a: a["id"])
 
     def _roll_off(self, rid, settings, kind, key, by_char):
         chars = sorted(by_char)

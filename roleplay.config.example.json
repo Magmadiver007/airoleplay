@@ -4,15 +4,33 @@
       "type": "gemini",
       "api_key_env": "GEMINI_API_KEY",
       "requests_per_minute": 8,
+      "temperature": 0.8,
       "max_output_tokens": 2048
+    },
+    "gemini_gm": {
+      "type": "gemini",
+      "api_key_env": "GEMINI_API_KEY",
+      "requests_per_minute": 7,
+      "temperature": 1.0,
+      "max_output_tokens": 4096
     }
   },
   "default": {
     "provider": "gemini",
-    "model": "gemini-3.8-flash"
+    "model": "ИМЯ_БЫСТРОЙ_МОДЕЛИ"
+  },
+  "roles": {
+    "gm": {
+      "provider": "gemini_gm",
+      "model": "ИМЯ_БОЛЕЕ_СИЛЬНОЙ_МОДЕЛИ"
+    }
   },
   "prices_per_1m": {
-    "gemini/gemini-3.8-flash": [
+    "gemini/ИМЯ_БЫСТРОЙ_МОДЕЛИ": [
+      0.0,
+      0.0
+    ],
+    "gemini_gm/ИМЯ_БОЛЕЕ_СИЛЬНОЙ_МОДЕЛИ": [
       0.0,
       0.0
     ]
